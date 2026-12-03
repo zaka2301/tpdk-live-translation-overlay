@@ -80,9 +80,13 @@ screen:
   region: null            # {left, top, width, height} in physical pixels; null = pick in the UI
   capture_interval_ms: 2000
   change_threshold: 0.02  # fraction of pixels that must change to trigger OCR
+  motion_ttl: 4           # passes a cell stays ignored after OCR text was unchanged
+  max_motion_fraction: 0.5  # above this, trust pixels instead of the motion mask
   # Recording mode: keep the caption, slide overlay, and history visible to
   # OBS/screen shares and hide them only around each OCR grab (brief blink when
-  # the slide changes). Leave false to exclude all three from capture.
+  # the slide changes). The UI hides an unknown-region window rather than
+  # risk leaking it into the grab. Leave false to exclude the windows from
+  # capture entirely.
   recording_mode: true
 
 ocr:

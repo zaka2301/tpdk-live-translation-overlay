@@ -32,6 +32,7 @@ from tpdk_overlay.contracts import (
     NoticeEvent,
     NoticeLevel,
     OcrFrameEvent,
+    OcrRecaptureCommand,
     OverlayToggleCommand,
     OverlayVisibilityEvent,
     RegionUpdateCommand,
@@ -304,6 +305,7 @@ class OverlayApp(QObject):
         self._caption.stopRequested.connect(self._stop_session)
         self._caption.historyRequested.connect(self._show_history)
         self._caption.regionRequested.connect(self._pick_region)
+        self._caption.recaptureRequested.connect(self._send_recapture)
         self._caption.languagesChanged.connect(self._on_languages_changed)
         self._caption.intervalChanged.connect(self._on_interval_changed)
         self._caption.finalPainted.connect(self._ack)
@@ -466,6 +468,13 @@ class OverlayApp(QObject):
     def _on_ocr_frame(self, event: OcrFrameEvent) -> None:
         """Paint translated slide blocks and report NFR-03's paint time."""
 
+        if self._region is None:
+            # The backend may hold a region override from an earlier session
+            # while this UI started with no configured region. The frame's
+            # region is authoritative; the caption hide check and the region
+            # button need it.
+            self._region = event.region
+            self._caption.set_region(event.region)
         if self._ocr is None:
             return
         self._ocr.show_frame(event)
@@ -514,7 +523,11 @@ class OverlayApp(QObject):
         of them would read its text back as slide text. A window is only hidden
         when it overlaps the captured region, and the ack carries its physical
         rect so the backend can mask it out of the slide-change score while it
-        is visible between grabs.
+        is visible between grabs. When the UI does not know the region yet (the
+        backend may hold a ``region.update`` override from an earlier session
+        while ``screen.region`` is null), the window is treated as overlapping
+        rather than skipped: an extra blink is cheaper than caption/history text
+        leaking into the OCR frame.
         """
 
         window = self._history if event.target == "history" else self._caption
@@ -527,7 +540,8 @@ class OverlayApp(QObject):
             return
         was_visible = window.isVisible()
         rect = physical_rect_for(window) if was_visible else None
-        hidden = bool(was_visible and _overlaps(self._region, rect))
+        overlaps = self._region is None or _overlaps(self._region, rect)
+        hidden = bool(was_visible and overlaps)
         if hidden:
             self._capture_hidden.add(event.target)
             window.hide()
@@ -672,6 +686,11 @@ class OverlayApp(QObject):
     def _on_region_cancelled(self) -> None:
         self._picker = None
 
+    def _send_recapture(self) -> None:
+        """Ask the backend for one immediate OCR pass (manual override)."""
+
+        self._send(OcrRecaptureCommand())
+
     # -- tray --------------------------------------------------------------
 
     def _build_tray(self) -> QSystemTrayIcon | None:
@@ -724,6 +743,10 @@ class OverlayApp(QObject):
         region_action.triggered.connect(lambda: self._pick_region())
         menu.addAction(region_action)
 
+        self._action_recapture = QAction("Re-capture slide text", menu)
+        self._action_recapture.triggered.connect(lambda: self._send_recapture())
+        menu.addAction(self._action_recapture)
+
         menu.addSeparator()
         quit_action = QAction("Quit", menu)
         quit_action.triggered.connect(self._app.quit)
@@ -749,6 +772,7 @@ class OverlayApp(QObject):
         self._action_pause.setText(
             "Resume" if self._state is SessionState.PAUSED else "Pause"
         )
+        self._action_recapture.setEnabled(active)
         with QSignalBlocker(self._action_visible):
             self._action_visible.setChecked(self._caption.isVisible())
         if self._action_ocr is not None:

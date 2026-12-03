@@ -186,6 +186,25 @@ class FakeTranslator:
         pass
 
 
+class CountingTranslator(FakeTranslator):
+    """Record each translated batch so dedupe/cache behavior is observable."""
+
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+
+    def translate(
+        self,
+        texts: list[str],
+        *,
+        source_lang: str,
+        target_lang: str,
+    ) -> list[str]:
+        self.calls.append(list(texts))
+        return super().translate(
+            texts, source_lang=source_lang, target_lang=target_lang
+        )
+
+
 class FakeSummarizer:
     """Record summary requests; ``fail`` mimics an unreachable Gemini API."""
 
@@ -838,6 +857,13 @@ def test_ocr_frames_follow_slide_changes(tmp_path: Path) -> None:
         time.sleep(0.4)
         assert engine.calls == 1
 
+        engine.result = [
+            OcrLine(
+                text="A new slide heading",
+                bbox=BBox(x=10, y=10, w=200, h=30),
+                confidence=0.95,
+            )
+        ]
         source.frame = np.full((90, 160, 3), 255, dtype=np.uint8)
         started = time.monotonic()
         second, _ = _wait_for(
@@ -890,6 +916,171 @@ def test_ocr_frames_follow_slide_changes(tmp_path: Path) -> None:
     ocr_rows = [row for row in rows if row["kind"] == "ocr"]
     assert ocr_rows, "the render.ack did not produce an OCR latency row"
     assert ocr_rows[-1]["painted_ts_ms"] == str(second["ts_ms"] + 90)
+
+
+def test_unchanged_slide_text_is_not_reemitted_or_retranslated(
+    tmp_path: Path,
+) -> None:
+    """Pixel churn on one slide must not emit frames, translate, or persist."""
+
+    base = _config(tmp_path)
+    config = base.model_copy(
+        update={
+            "screen": base.screen.model_copy(
+                update={"enabled": True, "capture_interval_ms": 100}
+            ),
+            "ocr": base.ocr.model_copy(update={"enabled": True}),
+        }
+    )
+    source = FakeScreenSource(np.zeros((90, 160, 3), dtype=np.uint8))
+    engine = FakeOcrEngine()
+    translator = CountingTranslator()
+
+    def factory(_config: AppConfig) -> PipelinePorts:
+        return PipelinePorts(
+            audio_source=FakeAudioSource([]),
+            asr_client=FakeAsrClient(),
+            translator=translator,
+            segmenter_factory=FakeSegmenter,
+            screen_source=source,
+            ocr_engine=engine,
+            change_detector=SlideChangeDetector(config.screen),
+        )
+
+    app = create_app(config, ports_factory=factory)
+    region = {"left": 0, "top": 0, "width": 160, "height": 90, "monitor": 1}
+
+    with TestClient(app) as client, client.websocket_connect("/ws") as ws:
+        assert _recv(ws)["state"] == "idle"
+        ws.send_text(
+            json.dumps(
+                {
+                    "type": "session.start",
+                    "source_lang": "en",
+                    "target_lang": "id",
+                    "region": region,
+                }
+            )
+        )
+        first, _ = _wait_for(
+            ws, lambda message: message["type"] == "ocr.frame", timeout=5.0
+        )
+        assert translator.calls == [["Slide heading"]]
+
+        # New pixels on the same slide: OCR runs again, but the text is
+        # identical, so no second frame is emitted and MT is not rerun.
+        source.frame = np.full((90, 160, 3), 200, dtype=np.uint8)
+        _, seen = _wait_for(ws, lambda _message: engine.calls >= 2, timeout=3.0)
+        assert not [message for message in seen if message["type"] == "ocr.frame"]
+        assert translator.calls == [["Slide heading"]]
+
+        # A genuinely new line repaints the frame; the cached heading is not
+        # translated again.
+        engine.result = [
+            *engine.result,
+            OcrLine(
+                text="Second line",
+                bbox=BBox(x=10, y=50, w=180, h=30),
+                confidence=0.9,
+            ),
+        ]
+        source.frame = np.full((90, 160, 3), 255, dtype=np.uint8)
+        second, _ = _wait_for(
+            ws,
+            lambda message: message["type"] == "ocr.frame"
+            and message["frame_id"] > first["frame_id"],
+            timeout=3.0,
+        )
+        assert [block["text"] for block in second["blocks"]] == [
+            "Slide heading",
+            "Second line",
+        ]
+        assert translator.calls[-1] == ["Second line"]
+
+        ws.send_text(json.dumps({"type": "session.stop"}))
+        _wait_for(
+            ws,
+            lambda message: message["type"] == "session.state"
+            and message["state"] == "stopped",
+        )
+
+    session_dir = next((tmp_path / "data" / "sessions").iterdir())
+    slides = [
+        json.loads(line)
+        for line in (session_dir / "slides.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    assert [frame["blocks"][0]["text"] for frame in slides] == [
+        "Slide heading",
+        "Slide heading",
+    ]
+    assert len(slides) == 2, "pixel churn must not append duplicate slide rows"
+
+
+def test_manual_ocr_recapture_forces_an_immediate_frame(tmp_path: Path) -> None:
+    """Re-OCR bypasses the pixel gate and the interval, even on a static slide."""
+
+    base = _config(tmp_path)
+    config = base.model_copy(
+        update={
+            "screen": base.screen.model_copy(
+                update={"enabled": True, "capture_interval_ms": 5000}
+            ),
+            "ocr": base.ocr.model_copy(update={"enabled": True}),
+        }
+    )
+    source = FakeScreenSource(np.zeros((90, 160, 3), dtype=np.uint8))
+    engine = FakeOcrEngine()
+
+    def factory(_config: AppConfig) -> PipelinePorts:
+        return PipelinePorts(
+            audio_source=FakeAudioSource([]),
+            asr_client=FakeAsrClient(),
+            translator=FakeTranslator(),
+            segmenter_factory=FakeSegmenter,
+            screen_source=source,
+            ocr_engine=engine,
+            change_detector=SlideChangeDetector(config.screen),
+        )
+
+    app = create_app(config, ports_factory=factory)
+    region = {"left": 0, "top": 0, "width": 160, "height": 90, "monitor": 1}
+
+    with TestClient(app) as client, client.websocket_connect("/ws") as ws:
+        assert _recv(ws)["state"] == "idle"
+        ws.send_text(
+            json.dumps(
+                {
+                    "type": "session.start",
+                    "source_lang": "en",
+                    "target_lang": "id",
+                    "region": region,
+                }
+            )
+        )
+        first, _ = _wait_for(
+            ws, lambda message: message["type"] == "ocr.frame", timeout=5.0
+        )
+
+        started = time.monotonic()
+        ws.send_text(json.dumps({"type": "ocr.recapture"}))
+        second, _ = _wait_for(
+            ws,
+            lambda message: message["type"] == "ocr.frame"
+            and message["frame_id"] > first["frame_id"],
+            timeout=3.0,
+        )
+        assert time.monotonic() - started < 2.0
+        assert second["blocks"][0]["text"] == "Slide heading"
+
+        ws.send_text(json.dumps({"type": "session.stop"}))
+        _wait_for(
+            ws,
+            lambda message: message["type"] == "session.state"
+            and message["state"] == "stopped",
+        )
 
 
 class SlowWarmupOcrEngine(FakeOcrEngine):

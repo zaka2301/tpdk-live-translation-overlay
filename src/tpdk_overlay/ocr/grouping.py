@@ -117,4 +117,17 @@ def group_lines(
     return blocks[:max_blocks]
 
 
-__all__ = ["block_id", "group_lines"]
+def frame_signature(blocks: Sequence[OcrBlock]) -> tuple[str, ...]:
+    """Normalized block text in reading order; equal means the same slide text.
+
+    The OCR loop compares this with the last emitted frame. Geometry is
+    deliberately ignored: PaddleOCR boxes jitter by a pixel or two between
+    passes, which changes ``block_id`` without changing anything the student
+    reads. Rendering a new frame for that would repaint the overlay and feed
+    the change detector more work, so the frame is dropped instead.
+    """
+
+    return tuple(" ".join(block.text.casefold().split()) for block in blocks)
+
+
+__all__ = ["block_id", "frame_signature", "group_lines"]

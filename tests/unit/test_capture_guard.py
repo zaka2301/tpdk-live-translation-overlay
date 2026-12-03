@@ -471,7 +471,7 @@ class _CaptionHost:
     def __init__(
         self,
         caption: CaptionWindow,
-        region: ScreenRegion,
+        region: ScreenRegion | None,
         history: HistoryWindow | None = None,
     ) -> None:
         self._caption = caption
@@ -542,6 +542,57 @@ def test_caption_stays_visible_when_it_is_outside_the_region(
     assert caption.isVisible()
     assert host.sent[0].rect is not None
     caption.close()
+
+
+def test_caption_hides_when_the_region_is_unknown(
+    qt_app: QApplication,
+) -> None:
+    """A backend-held region override must not let caption text leak into OCR."""
+
+    caption = CaptionWindow(
+        UiConfig(),
+        source_lang="en",
+        target_lang="id",
+        checkpoint_interval_s=300,
+        capture_excluded=False,
+    )
+    caption.show()
+    qt_app.processEvents()
+    host = _CaptionHost(caption, None)
+
+    hide = OverlayVisibilityEvent(target="caption", visible=False)
+    host._on_overlay_visibility(hide)
+
+    assert not caption.isVisible()
+    ack = host.sent[0]
+    assert isinstance(ack, RenderAckCommand)
+    assert ack.rect is not None
+    caption.close()
+
+
+class _RegionSyncHost:
+    _on_ocr_frame = OverlayApp._on_ocr_frame
+
+    def __init__(self) -> None:
+        self._region = None
+        self._ocr = None
+        self.caption_region: ScreenRegion | None = None
+        self._caption = SimpleNamespace(set_region=self._set_caption_region)
+
+    def _set_caption_region(self, region: ScreenRegion) -> None:
+        self.caption_region = region
+
+
+def test_ocr_frame_fills_in_an_unknown_region() -> None:
+    """The first frame reveals a backend region the UI did not configure."""
+
+    host = _RegionSyncHost()
+    event = _frame()
+
+    host._on_ocr_frame(event)
+
+    assert host._region == event.region
+    assert host.caption_region == event.region
 
 
 def test_history_hides_for_capture_and_reports_its_rect(

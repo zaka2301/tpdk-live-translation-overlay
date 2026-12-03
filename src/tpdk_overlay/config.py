@@ -158,10 +158,20 @@ class ScreenConfig(_Section):
     region: ScreenRegion | None = None
     capture_interval_ms: int = Field(default=1000, ge=100)
     change_threshold: float = Field(default=0.02, ge=0.0, le=1.0)
+    # Cells that changed while OCR text stayed the same are treated as motion
+    # (webcam inset, video, animation, overlay repaint) and ignored for
+    # ``motion_ttl`` comparisons. Scrolling or new text is not masked because
+    # its OCR result changes, so its cells are never marked.
+    motion_ttl: int = Field(default=4, ge=1, le=30)
+    # Never ignore more than this share of the frame; a mostly-animated picture
+    # falls back to the pixel score instead of blinding the detector.
+    max_motion_fraction: float = Field(default=0.5, ge=0.0, le=1.0)
     # Recording mode: the caption, slide overlay, and history window stay
     # visible to OBS and screen shares, and the OCR loop hides them for the
-    # instant it grabs the region (a brief blink when the slide changes). Off by
-    # default: those windows are excluded from screen capture entirely, so
+    # instant it grabs the region (a brief blink when the slide changes). The
+    # UI treats an unknown region as overlapping and syncs it from the first
+    # OCR frame, so a backend-held region override cannot skip the hide. Off by
+    # default: the windows are excluded from screen capture entirely, so
     # recordings and shares never contain them.
     recording_mode: bool = False
 

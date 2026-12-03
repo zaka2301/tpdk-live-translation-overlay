@@ -21,6 +21,7 @@ from tpdk_overlay.contracts import (
     ClientCommand,
     NoticeEvent,
     NoticeLevel,
+    OcrRecaptureCommand,
     OverlayToggleCommand,
     PingCommand,
     PongEvent,
@@ -139,6 +140,8 @@ class ConnectionManager:
             orchestrator.update_settings(command.patch)
         elif isinstance(command, RegionUpdateCommand):
             orchestrator.update_region(command.region)
+        elif isinstance(command, OcrRecaptureCommand):
+            orchestrator.request_ocr_recapture()
         elif isinstance(command, OverlayToggleCommand):
             orchestrator.set_overlay_visibility(command.target, command.visible)
         elif isinstance(command, SummaryFinalRequestCommand):

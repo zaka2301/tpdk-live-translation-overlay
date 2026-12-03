@@ -8,6 +8,7 @@ from tpdk_overlay.contracts import (
     NoticeEvent,
     OcrBlock,
     OcrFrameEvent,
+    OcrRecaptureCommand,
     OverlayVisibilityEvent,
     PingCommand,
     PongEvent,
@@ -107,6 +108,9 @@ def test_pong_defaults_and_command_parsing() -> None:
 
     ping = parse_client_command('{"type": "ping"}')
     assert isinstance(ping, PingCommand)
+
+    recapture = parse_client_command('{"type": "ocr.recapture"}')
+    assert isinstance(recapture, OcrRecaptureCommand)
 
 
 def test_notice_level_enum() -> None:

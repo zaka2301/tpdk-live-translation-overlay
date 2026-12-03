@@ -105,12 +105,56 @@ def test_fully_masked_frame_scores_zero() -> None:
     assert detector.score(frame, mask=[BBox(x=0, y=0, w=640, h=360)]) == 0.0
 
 
-def test_remember_replaces_the_reference_frame() -> None:
-    detector = SlideChangeDetector(ScreenConfig())
+def test_pixel_level_compression_noise_is_averaged_out() -> None:
+    """Video compression jitter must not OCR a static slide every pass."""
+
+    detector = SlideChangeDetector(ScreenConfig(change_threshold=0.02))
     frame = _frame()
     detector.score(frame)
-    changed = frame.copy()
-    changed[250:330, 400:620] = 255
-    detector.remember(changed)
 
-    assert detector.score(changed.copy()) == 0.0
+    rng = np.random.default_rng(7)
+    noisy = np.clip(
+        frame.astype(np.int16) + rng.integers(-12, 13, frame.shape), 0, 255
+    ).astype(np.uint8)
+
+    assert detector.score(noisy) < 0.02
+
+
+def _webcam_frame(value: int) -> np.ndarray:
+    frame = _frame()
+    frame[40:100, 400:560] = value
+    return frame
+
+
+def test_marking_motion_ignores_a_webcam_region() -> None:
+    detector = SlideChangeDetector(ScreenConfig(change_threshold=0.02, motion_ttl=3))
+    detector.score(_webcam_frame(0))
+    assert detector.score(_webcam_frame(255)) > 0.02
+    detector.mark_motion()
+
+    assert detector.score(_webcam_frame(128)) < 0.005
+
+
+def test_motion_mask_expires_when_the_webcam_stops_moving() -> None:
+    detector = SlideChangeDetector(ScreenConfig(change_threshold=0.02, motion_ttl=2))
+    detector.score(_webcam_frame(0))
+    detector.score(_webcam_frame(255))
+    detector.mark_motion()
+
+    detector.score(_webcam_frame(255))
+    detector.score(_webcam_frame(255))  # mask aged out
+
+    assert detector.score(_webcam_frame(0)) > 0.02
+
+
+def test_motion_mask_never_blinds_most_of_the_frame() -> None:
+    detector = SlideChangeDetector(
+        ScreenConfig(change_threshold=0.02, max_motion_fraction=0.2)
+    )
+    detector.score(_frame())
+
+    changed = np.full_like(_frame(), 255)
+    assert detector.score(changed) > 0.02
+    detector.mark_motion()  # would cover nearly the whole frame
+
+    assert detector.score(_frame()) > 0.02

@@ -194,8 +194,8 @@ class OverlayVisibilityEvent(Event):
     window when it overlaps the captured region), acknowledges with
     ``RenderAckCommand`` once the window is off the compositor, and restores its
     own visibility afterwards. The backend only sends it when
-    ``screen.recording_mode`` is on, so the overlays stay visible to
-    OBS/screen shares and the OCR loop still grabs clean pixels.
+    ``screen.recording_mode`` is on, so the overlays stay visible to OBS and
+    screen shares and the OCR loop still grabs clean pixels.
     """
 
     type: Literal["overlay.visibility"] = "overlay.visibility"
@@ -301,6 +301,16 @@ class OverlayToggleCommand(Command):
     visible: bool
 
 
+class OcrRecaptureCommand(Command):
+    """Ask the backend for one immediate slide OCR pass.
+
+    The automatic detector can miss a slide change; this bypasses both the
+    pixel-change gate and the identical-text dedupe for one pass.
+    """
+
+    type: Literal["ocr.recapture"] = "ocr.recapture"
+
+
 class SummaryFinalRequestCommand(Command):
     type: Literal["summary.final_request"] = "summary.final_request"
 
@@ -344,6 +354,7 @@ ClientCommand = Annotated[
     | SettingsUpdateCommand
     | RegionUpdateCommand
     | OverlayToggleCommand
+    | OcrRecaptureCommand
     | SummaryFinalRequestCommand
     | RenderAckCommand
     | PingCommand,
@@ -375,6 +386,7 @@ __all__ = [
     "NoticeLevel",
     "OcrBlock",
     "OcrFrameEvent",
+    "OcrRecaptureCommand",
     "OverlayToggleCommand",
     "OverlayVisibilityEvent",
     "PingCommand",

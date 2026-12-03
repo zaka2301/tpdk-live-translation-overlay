@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from tpdk_overlay.config import UiConfig
 from tpdk_overlay.contracts import (
+    OcrRecaptureCommand,
     OverlayToggleCommand,
     SessionStartCommand,
     SessionState,
@@ -151,3 +152,22 @@ def test_ocr_visibility_toggle_tracks_intent() -> None:
     assert isinstance(command, OverlayToggleCommand)
     assert command.target == "ocr"
     assert command.visible is False
+
+
+class _RecaptureSender:
+    _send_recapture = OverlayApp._send_recapture
+
+    def __init__(self) -> None:
+        self.sent: list[object] = []
+
+    def _send(self, command: object) -> None:
+        self.sent.append(command)
+
+
+def test_recapture_button_sends_the_command() -> None:
+    sender = _RecaptureSender()
+
+    sender._send_recapture()
+
+    assert len(sender.sent) == 1
+    assert isinstance(sender.sent[0], OcrRecaptureCommand)

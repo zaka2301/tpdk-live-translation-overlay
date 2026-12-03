@@ -58,7 +58,7 @@ from tpdk_overlay.contracts import (
     TranslationStatus,
 )
 from tpdk_overlay.mt.languages import to_nllb
-from tpdk_overlay.ocr.grouping import block_id, group_lines
+from tpdk_overlay.ocr.grouping import block_id, frame_signature, group_lines
 from tpdk_overlay.pipeline.events import EventBus
 from tpdk_overlay.pipeline.metrics import MetricsRecorder
 from tpdk_overlay.pipeline.session import SessionClock, SessionStore
@@ -94,6 +94,10 @@ _STOP_BUDGET_S = 3.0
 _PUT_BUDGET_S = 5.0
 _MT_POLL_S = 0.2
 _OCR_IDLE_WAIT_S = 0.2
+# OCR block translations reused across frames in one session. A one-line slide
+# change must not re-translate the rest of the slide; the cap keeps a long
+# lecture bounded.
+_OCR_TRANSLATION_CACHE_MAX = 512
 # Recording mode: wait at most 1 s for the UI to confirm the OCR overlay is
 # hidden, then give the compositor ~3 frames to actually drop the window before
 # grabbing the screen. Without the settle, BitBlt can still see the old frame.
@@ -295,6 +299,12 @@ class Orchestrator:
         self._capture_ack_targets: dict[str, str] = {}
         self._capture_ack_lock = threading.Lock()
         self._capture_ack_waiters: dict[str, threading.Event] = {}
+        # (source_lang, target_lang, *normalized text) of the last emitted OCR
+        # frame. A new capture with the same key is OCR jitter or non-text
+        # animation, not a new slide.
+        self._last_ocr_key: tuple[str, ...] | None = None
+        # Session-scoped OCR translation reuse, keyed by (src, tgt, text).
+        self._ocr_translation_cache: dict[tuple[str, str, str], str] = {}
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._startup_task: asyncio.Task[None] | None = None
@@ -305,6 +315,11 @@ class Orchestrator:
 
         self._stop_event = threading.Event()
         self._paused = threading.Event()
+        # Manual slide re-capture: set by the command, consumed by the OCR pass
+        # to bypass the pixel gate and the text dedupe; _ocr_wake shortens the
+        # inter-pass sleep so the button repaints immediately.
+        self._ocr_recapture = threading.Event()
+        self._ocr_wake = threading.Event()
         self._asr_queue: queue.Queue[Any] = queue.Queue(maxsize=_ASR_QUEUE_SIZE)
         self._mt_queue: queue.Queue[Any] = queue.Queue(maxsize=_MT_QUEUE_SIZE)
         self._capture_thread: threading.Thread | None = None
@@ -434,6 +449,7 @@ class Orchestrator:
 
         self._transition(SessionState.STOPPING)
         self._stop_event.set()
+        self._ocr_wake.set()
         self._paused.clear()
 
         startup = self._startup_task
@@ -535,6 +551,15 @@ class Orchestrator:
             self._settings.source_lang = patch.source_lang
         if patch.target_lang is not None:
             self._settings.target_lang = patch.target_lang
+        if patch.source_lang is not None or patch.target_lang is not None:
+            # A visible slide must repaint in the new language even when its
+            # pixels and text did not change, so force one OCR pass.
+            self._last_ocr_key = None
+            ports = self._ports
+            if ports is not None:
+                reset = getattr(ports.change_detector, "reset", None)
+                if callable(reset):
+                    reset()
         if patch.checkpoint_interval_s is not None:
             self._settings.checkpoint_interval_s = patch.checkpoint_interval_s
         if patch.ocr_enabled is not None:
@@ -557,6 +582,46 @@ class Orchestrator:
             reset = getattr(ports.change_detector, "reset", None)
             if callable(reset):
                 reset()
+        # The first frame of the new region must reach the overlay even when
+        # its text happens to match the previous region's.
+        self._last_ocr_key = None
+
+    def request_ocr_recapture(self) -> None:
+        """Force one slide OCR pass, bypassing the pixel and text gates.
+
+        The automatic detector can miss a slide change (a webcam or video can
+        mask it, or a subtle layout change may stay under the threshold); this
+        is the manual override. The OCR loop wakes immediately instead of
+        waiting for its next interval.
+        """
+
+        if self._state not in (SessionState.RUNNING, SessionState.PAUSED):
+            self._notice(
+                NoticeLevel.WARNING,
+                "session_not_running",
+                "slide re-capture requires a running session",
+            )
+            return
+        settings = self._settings
+        if (
+            settings is None
+            or not settings.screen_enabled
+            or not settings.ocr_enabled
+            or settings.region is None
+        ):
+            self._notice(
+                NoticeLevel.WARNING,
+                "ocr_unavailable",
+                "slide OCR is not active",
+            )
+            return
+        self._ocr_recapture.set()
+        self._ocr_wake.set()
+        self._notice(
+            NoticeLevel.INFO,
+            "ocr_recapture",
+            "slide re-capture requested",
+        )
 
     def set_overlay_visibility(self, target: str, visible: bool) -> None:
         """Remember the UI's local caption/OCR visibility toggle."""
@@ -1390,18 +1455,27 @@ class Orchestrator:
                 logger.warning("screen OCR pass failed: %s", exc, exc_info=True)
                 self._notice(NoticeLevel.WARNING, "ocr_error", f"screen OCR failed: {exc}")
             elapsed_s = time.monotonic() - started
-            self._stop_event.wait(max(0.0, interval_s - elapsed_s))
+            self._ocr_wake.wait(max(0.0, interval_s - elapsed_s))
+            self._ocr_wake.clear()
 
     def _run_ocr_pass(self, region: ScreenRegion, ports: PipelinePorts) -> None:
         assert ports.screen_source is not None and ports.ocr_engine is not None
         assert self._settings is not None
+        forced = self._ocr_recapture.is_set()
+        if forced:
+            self._ocr_recapture.clear()
         image = ports.screen_source.capture(region)
         change_ts_ms = now_ms()
         score = 1.0
         mask = self._capture_mask(region)
         if ports.change_detector is not None:
+            # Always compare consecutive composed frames. In recording mode the
+            # overlay panels are part of both frames (and their boxes are
+            # masked), so they cancel; diffing a composed frame against the
+            # clean grab would score the overlay itself as a change on every
+            # pass and OCR a static slide forever.
             score = float(ports.change_detector.score(image, mask=mask))
-        if score < self._config.screen.change_threshold:
+        if not forced and score < self._config.screen.change_threshold:
             return
 
         if self._config.screen.recording_mode:
@@ -1410,8 +1484,6 @@ class Orchestrator:
             clean = self._capture_with_overlay_hidden(region, ports)
             if clean is None:
                 return
-            if ports.change_detector is not None:
-                ports.change_detector.remember(clean)
             image = clean
 
         stopwatch = Stopwatch()
@@ -1421,17 +1493,34 @@ class Orchestrator:
             line for line in lines if line.confidence >= self._config.ocr.min_confidence
         ][: self._config.ocr.max_blocks]
 
-        blocks: tuple[OcrBlock, ...] = ()
+        blocks: tuple[OcrBlock, ...] = (
+            self._group_blocks(lines, ports) if lines else ()
+        )
+        # Languages are part of the key: a mid-pass settings update must not
+        # let a frame painted in the old language suppress the new one.
+        signature = (
+            self._settings.source_lang,
+            self._settings.target_lang,
+            *frame_signature(blocks),
+        )
+        if not forced and signature == self._last_ocr_key:
+            # Same recognized text as the frame already on screen: the pixels
+            # changed (video noise, OCR box jitter, a non-text animation), not
+            # the slide content. Remember which cells moved so a webcam/video
+            # stops tripping the detector, then drop the frame: no translation,
+            # no new slides.jsonl row, no repaint that would feed the detector.
+            marker = getattr(ports.change_detector, "mark_motion", None)
+            if callable(marker):
+                marker()
+            logger.debug("slide text unchanged; skipping OCR frame")
+            return
+
         mt_ms: int | None = None
-        if lines:
-            blocks = self._group_blocks(lines, ports)
+        translation_ok = True
+        if blocks:
             stopwatch = Stopwatch()
             try:
-                translations = ports.translator.translate(
-                    [block.text for block in blocks],
-                    source_lang=self._settings.source_lang,
-                    target_lang=self._settings.target_lang,
-                )
+                translations = self._translate_ocr_blocks(blocks, ports)
                 mt_ms = stopwatch.elapsed_ms()
                 blocks = tuple(
                     block.model_copy(
@@ -1443,6 +1532,7 @@ class Orchestrator:
                     for block, translation in zip(blocks, translations, strict=True)
                 )
             except Exception as exc:  # noqa: BLE001 - keep the source blocks visible
+                translation_ok = False
                 mt_ms = stopwatch.elapsed_ms()
                 logger.warning("OCR block translation failed: %s", exc)
                 self._notice(
@@ -1468,6 +1558,11 @@ class Orchestrator:
             change_ts_ms=change_ts_ms,
         )
         self._publish(event)
+        if translation_ok:
+            # Only a successfully painted frame suppresses the next identical
+            # OCR result; a failed translation should be retried on the next
+            # pass even though the slide text did not change.
+            self._last_ocr_key = signature
         if self._config.screen.recording_mode:
             if blocks:
                 # Mask these panels out of the next change score; the previous
@@ -1600,6 +1695,47 @@ class Orchestrator:
                 for line in lines
             )
         return blocks[: self._config.ocr.max_blocks]
+
+    def _translate_ocr_blocks(
+        self, blocks: Sequence[OcrBlock], ports: PipelinePorts
+    ) -> list[str]:
+        """Translate OCR block text, reusing earlier results within the session.
+
+        A slide change usually touches one or two lines, so re-running MT for
+        every unchanged block would dominate the OCR pass. The cache is keyed
+        by language pair and exact text and trimmed FIFO so a long lecture
+        cannot grow it without bound.
+        """
+
+        assert self._settings is not None
+        source_lang = self._settings.source_lang
+        target_lang = self._settings.target_lang
+        keys = [(source_lang, target_lang, block.text) for block in blocks]
+        missing: list[tuple[str, str, str]] = []
+        queued: set[tuple[str, str, str]] = set()
+        for key in keys:
+            if key in self._ocr_translation_cache or key in queued:
+                continue
+            queued.add(key)
+            missing.append(key)
+        if missing:
+            translated = ports.translator.translate(
+                [key[2] for key in missing],
+                source_lang=source_lang,
+                target_lang=target_lang,
+            )
+            if len(translated) != len(missing):
+                raise ValueError(
+                    f"translator returned {len(translated)} results for "
+                    f"{len(missing)} OCR blocks"
+                )
+            for key, text in zip(missing, translated, strict=True):
+                self._ocr_translation_cache[key] = text
+            while len(self._ocr_translation_cache) > _OCR_TRANSLATION_CACHE_MAX:
+                self._ocr_translation_cache.pop(
+                    next(iter(self._ocr_translation_cache))
+                )
+        return [self._ocr_translation_cache[key] for key in keys]
 
     # -- checkpoints -------------------------------------------------------
 
@@ -1763,6 +1899,11 @@ class Orchestrator:
         self._partial_event = None
         self._stop_event = threading.Event()
         self._paused = threading.Event()
+        # Manual slide re-capture: set by the command, consumed by the OCR pass
+        # to bypass the pixel gate and the text dedupe; _ocr_wake shortens the
+        # inter-pass sleep so the button repaints immediately.
+        self._ocr_recapture = threading.Event()
+        self._ocr_wake = threading.Event()
         self._asr_queue = queue.Queue(maxsize=_ASR_QUEUE_SIZE)
         self._mt_queue = queue.Queue(maxsize=_MT_QUEUE_SIZE)
         self._capture_thread = None
@@ -1787,6 +1928,8 @@ class Orchestrator:
         self._last_checkpoint_to_ms = 0
         self._recent_frame_rects.clear()
         self._overlay_rects.clear()
+        self._last_ocr_key = None
+        self._ocr_translation_cache.clear()
         with self._capture_ack_lock:
             for waiter in self._capture_ack_waiters.values():
                 waiter.set()

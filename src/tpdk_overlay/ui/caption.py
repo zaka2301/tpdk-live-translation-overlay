@@ -308,6 +308,7 @@ class CaptionWindow(QWidget):
     stopRequested = Signal()
     historyRequested = Signal()
     regionRequested = Signal()
+    recaptureRequested = Signal()
     languagesChanged = Signal(str, str)
     intervalChanged = Signal(int)
     finalPainted = Signal(object)
@@ -437,6 +438,13 @@ class CaptionWindow(QWidget):
         self._region_button.setToolTip("Select the screen region that contains the slides")
         self._region_button.clicked.connect(self.regionRequested.emit)
         row.addWidget(self._region_button)
+
+        self._recapture_button = QPushButton("Re-OCR", self._controls)
+        self._recapture_button.setToolTip(
+            "Force one slide OCR pass when automatic slide detection misses a change"
+        )
+        self._recapture_button.clicked.connect(self.recaptureRequested.emit)
+        row.addWidget(self._recapture_button)
 
         self._history_button = QPushButton("History", self._controls)
         self._history_button.setToolTip("Show final captions and export them")

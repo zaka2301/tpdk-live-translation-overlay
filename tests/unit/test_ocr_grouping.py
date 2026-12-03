@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from tpdk_overlay.contracts import BBox
-from tpdk_overlay.ocr.grouping import block_id, group_lines
+from tpdk_overlay.contracts import BBox, OcrBlock
+from tpdk_overlay.ocr.grouping import block_id, frame_signature, group_lines
 from tpdk_overlay.ports import OcrLine
 
 
@@ -89,3 +89,25 @@ def test_block_id_is_stable_and_text_sensitive() -> None:
 
 def test_empty_input_yields_no_blocks() -> None:
     assert group_lines([], gap_px=18, max_blocks=10) == []
+
+
+def test_frame_signature_ignores_geometry_and_case_jitter() -> None:
+    first = _block("Heading", 10, 10)
+    jittered = _block("  heading ", 12, 11)
+
+    assert frame_signature([first]) == frame_signature([jittered])
+
+
+def test_frame_signature_changes_when_text_changes() -> None:
+    assert frame_signature([_block("Heading", 10, 10)]) != frame_signature(
+        [_block("Heading", 10, 10), _block("A new line", 10, 60)]
+    )
+
+
+def _block(text: str, x: int, y: int) -> OcrBlock:
+    return OcrBlock(
+        block_id=block_id(BBox(x=x, y=y, w=100, h=20), text),
+        bbox=BBox(x=x, y=y, w=100, h=20),
+        text=text,
+        confidence=0.9,
+    )
