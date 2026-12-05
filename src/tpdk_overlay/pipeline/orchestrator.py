@@ -1575,7 +1575,7 @@ class Orchestrator:
         if self._metrics is not None and blocks:
             self._metrics.note(event)
         if self._session is not None:
-            self._session.append_slide(event)
+            self._session.append_slide(event, image)
         with self._records_lock:
             self._slide_records.append(
                 {
@@ -1843,7 +1843,14 @@ class Orchestrator:
                 )
             )
             return
-        path = session.write_final(markdown)
+        md_path = session.write_final(markdown)
+        try:
+            path = await asyncio.to_thread(
+                session.write_final_pdf, markdown, duration_ms=t_to_ms
+            )
+        except Exception as exc:  # noqa: BLE001 - keep markdown artifact if PDF render fails
+            logger.warning("final summary PDF failed: %s", exc)
+            path = md_path
         self._publish(
             SummaryFinalEvent(
                 session_id=session.session_id,

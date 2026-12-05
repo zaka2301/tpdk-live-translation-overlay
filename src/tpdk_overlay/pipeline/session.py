@@ -9,8 +9,10 @@ the append-only files the report and evaluation scripts read back:
     One final :class:`~tpdk_overlay.contracts.TranscriptSegmentEvent` per line.
 ``slides.jsonl``
     One :class:`~tpdk_overlay.contracts.OcrFrameEvent` per OCR pass.
-``summary_checkpoint_NN.md`` / ``summary_final.md``
-    Summary markdown.
+``slide_images/``
+    JPEG captures corresponding to the persisted OCR frames.
+``summary_checkpoint_NN.md`` / ``summary_final.md`` / ``summary_final.pdf``
+    Summary markdown and consolidated final PDF, including captured slides.
 ``metrics.csv``
     Written by :mod:`tpdk_overlay.pipeline.metrics` from render acks.
 
@@ -30,6 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from tpdk_overlay.contracts import OcrFrameEvent, TranscriptSegmentEvent
+from tpdk_overlay.ports import ImageArray
 from tpdk_overlay.utils.clock import monotonic_ms, now_ms
 
 
@@ -67,6 +70,7 @@ class SessionStore:
 
         self._transcript_path = self.dir / "transcript.jsonl"
         self._slides_path = self.dir / "slides.jsonl"
+        self._slide_images_dir = self.dir / "slide_images"
         self._session_path = self.dir / "session.json"
 
         self._lock = threading.Lock()
@@ -133,13 +137,22 @@ class SessionStore:
             with self._transcript_path.open("a", encoding="utf-8") as handle:
                 handle.write(line + "\n")
 
-    def append_slide(self, event: OcrFrameEvent) -> None:
-        """Append one OCR frame with its blocks."""
+    def append_slide(self, event: OcrFrameEvent, image: ImageArray) -> None:
+        """Persist one OCR frame and the clean image it was recognized from."""
 
         line = event.model_dump_json()
         with self._lock:
             if self._closed:
                 return
+            from PIL import Image
+
+            self._slide_images_dir.mkdir(exist_ok=True)
+            image_path = self._slide_images_dir / f"slide_{event.frame_id:010d}.jpg"
+            temporary = image_path.with_name(f".{image_path.name}.tmp")
+            Image.fromarray(image[:, :, ::-1].copy()).save(
+                temporary, format="JPEG", quality=90
+            )
+            os.replace(temporary, image_path)
             with self._slides_path.open("a", encoding="utf-8") as handle:
                 handle.write(line + "\n")
 
@@ -152,6 +165,36 @@ class SessionStore:
         path = self.dir / "summary_final.md"
         path.write_text(markdown.rstrip() + "\n", encoding="utf-8")
         return path
+
+    def write_final_pdf(
+        self,
+        markdown: str,
+        *,
+        duration_ms: int | None = None,
+    ) -> Path:
+        from tpdk_overlay.summarize.pdf import SummaryPdfMetadata, write_summary_pdf
+
+        with self._lock:
+            source_lang = self._source_lang
+            target_lang = self._target_lang
+            slide_images = tuple(
+                sorted(
+                    self._slide_images_dir.glob("slide_*.jpg"),
+                    key=lambda path: int(path.stem.rsplit("_", 1)[1]),
+                )
+            )
+        path = self.dir / "summary_final.pdf"
+        return write_summary_pdf(
+            path,
+            markdown,
+            slide_images=slide_images,
+            metadata=SummaryPdfMetadata(
+                session_id=self.session_id,
+                source_lang=source_lang,
+                target_lang=target_lang,
+                duration_ms=duration_ms,
+            ),
+        )
 
     # -- internals ---------------------------------------------------------
 

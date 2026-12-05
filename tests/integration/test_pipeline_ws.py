@@ -1017,6 +1017,8 @@ def test_unchanged_slide_text_is_not_reemitted_or_retranslated(
         "Slide heading",
     ]
     assert len(slides) == 2, "pixel churn must not append duplicate slide rows"
+    slide_images = list((session_dir / "slide_images").glob("slide_*.jpg"))
+    assert len(slide_images) == 2, "persist one image for each emitted slide frame"
 
 
 def test_manual_ocr_recapture_forces_an_immediate_frame(tmp_path: Path) -> None:
@@ -1206,7 +1208,7 @@ def test_region_update_resets_slide_detector(tmp_path: Path) -> None:
 
 
 def test_checkpoints_and_auto_final_summary_are_persisted(tmp_path: Path) -> None:
-    """A 1 s interval emits summary.checkpoint; stop writes summary_final.md."""
+    """A 1 s interval emits summary.checkpoint; stop writes summary_final.md and .pdf."""
 
     summarizer = FakeSummarizer()
     loud = np.full(FRAME, 0.4, dtype=np.float32)
@@ -1261,8 +1263,11 @@ def test_checkpoints_and_auto_final_summary_are_persisted(tmp_path: Path) -> Non
     session_dir = next((tmp_path / "data" / "sessions").iterdir())
     checkpoint_file = session_dir / "summary_checkpoint_01.md"
     final_file = session_dir / "summary_final.md"
+    final_pdf = session_dir / "summary_final.pdf"
+    assert final["path"] == str(final_pdf)
     assert checkpoint_file.read_text(encoding="utf-8") == "## Topik\ncheckpoint 1\n"
     assert final_file.read_text(encoding="utf-8").startswith("## Ringkasan")
+    assert final_pdf.read_bytes().startswith(b"%PDF-")
     assert summarizer.checkpoint_requests
     assert "hello world" in summarizer.checkpoint_requests[0].transcript
     assert summarizer.final_requests[0].checkpoints == ["## Topik\ncheckpoint 1"]
@@ -1332,6 +1337,7 @@ def test_degraded_checkpoint_keeps_transcribing(tmp_path: Path) -> None:
     session_dir = next((tmp_path / "data" / "sessions").iterdir())
     assert (session_dir / "summary_checkpoint_01.md").exists()
     assert not (session_dir / "summary_final.md").exists()
+    assert not (session_dir / "summary_final.pdf").exists()
     rows = [
         json.loads(line)
         for line in (session_dir / "transcript.jsonl").read_text(encoding="utf-8").splitlines()

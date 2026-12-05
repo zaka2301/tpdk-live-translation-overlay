@@ -32,6 +32,7 @@ from tpdk_overlay.ports import (  # noqa: E402
     SummarizerUnavailable,
 )
 from tpdk_overlay.summarize import create_summarizer  # noqa: E402
+from tpdk_overlay.summarize.pdf import SummaryPdfMetadata, write_summary_pdf  # noqa: E402
 
 # Ten key points for the phase 6 acceptance check: gradient descent update,
 # non-convex loss, overshoot with a fixed step, step decay, cosine annealing,
@@ -189,8 +190,18 @@ async def _run(args: argparse.Namespace) -> int:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     checkpoint_path = args.out_dir / f"checkpoint_{stamp}.md"
     final_path = args.out_dir / f"final_{stamp}.md"
+    final_pdf_path = args.out_dir / f"final_{stamp}.pdf"
     checkpoint_path.write_text(checkpoint_markdown.rstrip() + "\n", encoding="utf-8")
     final_path.write_text(final_markdown.rstrip() + "\n", encoding="utf-8")
+    write_summary_pdf(
+        final_pdf_path,
+        final_markdown,
+        metadata=SummaryPdfMetadata(
+            source_lang=source,
+            target_lang=target,
+            duration_ms=60_000,
+        ),
+    )
 
     print("\n=== checkpoint ===")
     print(checkpoint_markdown)
@@ -198,6 +209,7 @@ async def _run(args: argparse.Namespace) -> int:
     print(final_markdown)
     print(f"\nwrote {checkpoint_path}")
     print(f"wrote {final_path}")
+    print(f"wrote {final_pdf_path}")
     return 0
 
 

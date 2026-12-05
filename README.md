@@ -148,8 +148,9 @@ The knobs you are most likely to touch:
 | `mt.translate_partials` | `true` | translate live previews too |
 
 Session artifacts go to `data/sessions/<session_id>/`: `session.json`,
-`transcript.jsonl`, `slides.jsonl`, checkpoint and final summaries, and
-`metrics.csv`.
+`transcript.jsonl`, `slides.jsonl`, `slide_images/`, checkpoint and final
+summaries, and `metrics.csv`. The final summary PDF includes the captured slide
+images as an appendix.
 
 ## Alternatives
 

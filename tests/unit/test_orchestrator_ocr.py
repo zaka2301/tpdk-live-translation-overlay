@@ -93,6 +93,7 @@ def _setup() -> tuple[Any, ...]:
         block_grouper=None,
     )
     published: list[Any] = []
+    saved_images: list[tuple[int, np.ndarray]] = []
     orchestrator = Orchestrator(config)
     orchestrator._settings = SessionSettings(
         source_lang="en",
@@ -102,7 +103,7 @@ def _setup() -> tuple[Any, ...]:
     )
     orchestrator._session = SimpleNamespace(
         session_id="session",
-        append_slide=lambda event: None,
+        append_slide=lambda event, image: saved_images.append((event.frame_id, image.copy())),
         set_languages=lambda source, target: None,
     )
     orchestrator._ports = ports
@@ -110,7 +111,7 @@ def _setup() -> tuple[Any, ...]:
     orchestrator._capture_with_overlay_hidden = (
         lambda region, ports: frames.slide.copy()
     )
-    return orchestrator, ports, published, ocr, frames
+    return orchestrator, ports, published, ocr, frames, saved_images
 
 
 def _frames(published: list[Any]) -> list[OcrFrameEvent]:
@@ -120,7 +121,7 @@ def _frames(published: list[Any]) -> list[OcrFrameEvent]:
 def test_static_slide_with_a_visible_overlay_ocrs_once() -> None:
     """Regression: composed-vs-clean scored the overlay as a change forever."""
 
-    orchestrator, ports, published, ocr, _frames_state = _setup()
+    orchestrator, ports, published, ocr, frames, saved_images = _setup()
 
     orchestrator._run_ocr_pass(REGION, ports)
     orchestrator._run_ocr_pass(REGION, ports)
@@ -129,12 +130,14 @@ def test_static_slide_with_a_visible_overlay_ocrs_once() -> None:
     assert [event.blocks[0].translation for event in _frames(published)] == [
         "[id] Heading"
     ]
+    assert len(saved_images) == 1
+    assert np.array_equal(saved_images[0][1], frames.slide)
 
 
 def test_webcam_motion_stops_triggering_ocr() -> None:
     """Cells that move while OCR text is unchanged are treated as motion."""
 
-    orchestrator, ports, published, ocr, frames = _setup()
+    orchestrator, ports, published, ocr, frames, _saved_images = _setup()
 
     orchestrator._run_ocr_pass(REGION, ports)
 
@@ -161,7 +164,7 @@ def test_webcam_motion_stops_triggering_ocr() -> None:
 
 
 def test_language_switch_repaints_a_static_slide() -> None:
-    orchestrator, ports, published, ocr, _frames_state = _setup()
+    orchestrator, ports, published, ocr, _frames_state, _saved_images = _setup()
 
     orchestrator._run_ocr_pass(REGION, ports)
     orchestrator._run_ocr_pass(REGION, ports)
@@ -175,7 +178,7 @@ def test_language_switch_repaints_a_static_slide() -> None:
 
 
 def test_manual_recapture_bypasses_both_gates() -> None:
-    orchestrator, ports, published, ocr, _frames_state = _setup()
+    orchestrator, ports, published, ocr, _frames_state, _saved_images = _setup()
 
     orchestrator._run_ocr_pass(REGION, ports)
     orchestrator._run_ocr_pass(REGION, ports)

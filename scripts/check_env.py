@@ -35,6 +35,7 @@ CORE_MODULES = [
     "mss",
     "soundcard",
     "scipy",
+    "fpdf",
     "tpdk_overlay",
 ]
 
